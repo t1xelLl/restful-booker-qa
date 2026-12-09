@@ -1,0 +1,24 @@
+services:
+  rbp-booking:
+    build: ${RBP_SOURCE:-./artifacts/stand}/booking
+  rbp-room:
+    build: ${RBP_SOURCE:-./artifacts/stand}/room
+  rbp-branding:
+    build: ${RBP_SOURCE:-./artifacts/stand}/branding
+  rbp-assets:
+    build: ${RBP_SOURCE:-./artifacts/stand}/assets
+    ports:
+      - "127.0.0.1:${RBP_PORT:-38083}:3003"
+    depends_on:
+      - rbp-booking
+      - rbp-room
+      - rbp-branding
+      - rbp-auth
+      - rbp-report
+      - rbp-message
+  rbp-auth:
+    build: ${RBP_SOURCE:-./artifacts/stand}/auth
+  rbp-report:
+    build: ${RBP_SOURCE:-./artifacts/stand}/report
+  rbp-message:
+    build: ${RBP_SOURCE:-./artifacts/stand}/message

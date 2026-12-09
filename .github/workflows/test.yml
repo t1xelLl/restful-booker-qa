@@ -1,0 +1,176 @@
+name: Restful Booker QA
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Test profile
+        type: choice
+        options: [public-smoke, isolated-regression, public-booking]
+        default: public-smoke
+      booking_case:
+        description: Single case for public-booking
+        type: choice
+        options: [E2E-01, INT-02, INT-05]
+        default: E2E-01
+      q_only:
+        description: Run Q cases separately on the isolated stand
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.profile == 'public-booking' && 'rbp-public-booking' || github.workflow }}-${{ inputs.profile == 'public-booking' && 'serial' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  TEST_PROFILE: ${{ inputs.profile || 'public-smoke' }}
+  TEST_TIMEZONE: UTC
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-test.txt
+      - uses: actions/setup-java@v4
+        if: inputs.profile == 'isolated-regression'
+        with:
+          distribution: temurin
+          java-version: '26'
+      - name: Start isolated application
+        if: inputs.profile == 'isolated-regression'
+        run: bash scripts/start-stand.sh
+      - run: pip install -r requirements-test.txt
+      - run: python -m playwright install --with-deps chromium
+      - name: Run Python tests
+        env:
+          BASE_URL: ${{ inputs.profile == 'isolated-regression' && 'http://127.0.0.1:38083' || '' }}
+          ADMIN_USERNAME: ${{ inputs.profile == 'isolated-regression' && 'admin' || (inputs.profile == 'public-booking' && secrets.ADMIN_USERNAME) || '' }}
+          ADMIN_PASSWORD: ${{ inputs.profile == 'isolated-regression' && 'password' || (inputs.profile == 'public-booking' && secrets.ADMIN_PASSWORD) || '' }}
+          BOOKING_CASE: ${{ inputs.booking_case }}
+          Q_ONLY: ${{ inputs.q_only }}
+          MESSAGE_STOP_COMMAND: docker compose -p rbp-qa -f stand.compose.yml stop rbp-message
+          MESSAGE_START_COMMAND: docker compose -p rbp-qa -f stand.compose.yml start rbp-message
+        run: |
+          args=()
+          if [[ "$TEST_PROFILE" == "public-booking" ]]; then args+=(-k "${BOOKING_CASE//-/_}"); fi
+          if [[ "$Q_ONLY" == "true" && "$TEST_PROFILE" == "isolated-regression" ]]; then args+=(--q-only); fi
+          python -m pytest tests/python "${args[@]}" --junitxml=artifacts/python-junit.xml \
+            --alluredir=artifacts/allure-results/python --allure-no-capture
+      - name: Summarize Python results
+        if: always() && hashFiles('artifacts/python-junit.xml') != ''
+        run: |
+          args=()
+          if [[ "$TEST_PROFILE" != "isolated-regression" || "${{ inputs.q_only }}" != "true" ]]; then args+=(--fail-on-blocked); fi
+          python scripts/junit_summary.py "${args[@]}" artifacts/python-junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-tests
+          path: |
+            artifacts/python-junit.xml
+            artifacts/python-browser/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: allure-results-python
+          path: artifacts/allure-results/python/
+          if-no-files-found: ignore
+      - name: Stop isolated application
+        if: always() && inputs.profile == 'isolated-regression'
+        run: docker compose -p rbp-qa -f stand.compose.yml down
+
+  javascript-ui:
+    if: inputs.profile != 'public-booking'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@v4
+        if: inputs.profile == 'isolated-regression'
+        with:
+          distribution: temurin
+          java-version: '26'
+      - name: Start isolated application
+        if: inputs.profile == 'isolated-regression'
+        run: bash scripts/start-stand.sh
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Run UI tests
+        env:
+          BASE_URL: ${{ inputs.profile == 'isolated-regression' && 'http://127.0.0.1:38083' || '' }}
+          ADMIN_USERNAME: ${{ inputs.profile == 'isolated-regression' && 'admin' || '' }}
+          ADMIN_PASSWORD: ${{ inputs.profile == 'isolated-regression' && 'password' || '' }}
+          TEST_Q: ${{ inputs.profile == 'isolated-regression' && inputs.q_only && '1' || '0' }}
+        run: npm test
+      - name: Summarize UI results
+        if: always() && hashFiles('artifacts/ui-junit.xml') != ''
+        run: |
+          args=()
+          if [[ "$TEST_PROFILE" != "isolated-regression" || "${{ inputs.q_only }}" != "true" ]]; then args+=(--fail-on-blocked); fi
+          python3 scripts/junit_summary.py "${args[@]}" artifacts/ui-junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: javascript-ui
+          path: |
+            artifacts/ui-junit.xml
+            artifacts/ui-html/
+            artifacts/ui-browser/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: allure-results-ui
+          path: artifacts/allure-results/ui/
+          if-no-files-found: ignore
+      - name: Stop isolated application
+        if: always() && inputs.profile == 'isolated-regression'
+        run: docker compose -p rbp-qa -f stand.compose.yml down
+
+  allure-report:
+    needs: [python-tests, javascript-ui]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ALLURE_Q_ONLY: ${{ inputs.profile == 'isolated-regression' && inputs.q_only }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: allure-results-*
+          path: artifacts/allure-results
+          merge-multiple: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: npm ci
+      - name: Generate combined Allure report
+        run: python3 scripts/allure_report.py artifacts/allure-results
+      - uses: actions/upload-artifact@v4
+        with:
+          name: allure-report
+          path: artifacts/allure-report/index.html
+          if-no-files-found: error
+      - name: Link to report artifact
+        run: echo 'Download **allure-report** from Artifacts and open index.html.' >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,6 @@
+pytest==8.4.2
+allure-pytest==2.16.2
+httpx==0.28.1
+pytest-playwright==0.7.2
+playwright==1.65.2
+tzdata==2025.2
